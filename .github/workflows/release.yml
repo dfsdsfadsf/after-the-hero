@@ -139,7 +139,8 @@ jobs:
           JAR="$ANDROID_HOME/platforms/android-35/android.jar"
           mkdir -p build/classes build/dex
           javac -source 8 -target 8 -bootclasspath "$JAR" -d build/classes android/MainActivity.java
-          "$BT/d8" --lib "$JAR" --min-api 24 --output build/dex build/classes/com/afterthehero/game/MainActivity.class
+          mapfile -d '' -t CLASS_FILES < <(find build/classes -name '*.class' -print0)
+          "$BT/d8" --lib "$JAR" --min-api 24 --output build/dex "${CLASS_FILES[@]}"
           "$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml --version-code "$V" --version-name "1.$V" -o build/unsigned.apk
           python3 - <<'PY'
           import zipfile
