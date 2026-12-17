@@ -6,6 +6,7 @@ on:
     paths:
       - 'game/**'
       - 'game.html.part-*'
+      - 'update-v*.json.gz'
       - 'android/**'
       - 'scripts/build-release.sh'
       - '.github/workflows/release.yml'
@@ -38,22 +39,63 @@ jobs:
               return (preferred if preferred.is_file() else pathlib.Path(p)).read_bytes()
           data=b''.join(read_part(p) for p in parts)
           assert len(data)==s['bytes'] and hashlib.sha256(data).hexdigest()==s['sha256'], 'Game source checksum mismatch'
+          # Updates are data-only byte edits, bound to the exact previous and resulting SHA-256.
+          import base64,gzip
+          bundles={}
+          for folder in (pathlib.Path('.'),pathlib.Path('game')):
+              for p in folder.glob('update-v*.json.gz'):
+                  m=re.fullmatch(r'update-v([0-9]+)[.]json[.]gz',p.name)
+                  if not m: continue
+                  n=int(m[1])
+                  if n in bundles: raise ValueError('Duplicate update bundle: '+str(n))
+                  bundles[n]=p
+          for n,p in sorted(bundles.items()):
+              if n<=v: continue
+              assert p.stat().st_size<=25*1024*1024, 'Update bundle too large'
+              with gzip.open(p,'rb') as stream:
+                  encoded=stream.read(100*1024*1024+1)
+              assert len(encoded)<=100*1024*1024
+              delta=json.loads(encoded)
+              assert n==v+1==delta['version'] and delta['base_sha256']==hashlib.sha256(data).hexdigest(), 'Incorrect update base or version'
+              out=bytearray(); pos=0
+              for start,end,replacement in delta['edits']:
+                  assert type(start) is int and type(end) is int and pos<=start<=end<=len(data)
+                  out.extend(data[pos:start]);out.extend(base64.b64decode(replacement,validate=True));pos=end
+                  assert len(out)<=100*1024*1024
+              out.extend(data[pos:]);data=bytes(out)
+              assert len(data)==delta['target_bytes'] and hashlib.sha256(data).hexdigest()==delta['target_sha256'], 'Update target checksum mismatch'
+              meta=delta['release']
+              assert meta['version']==n and isinstance(meta['title'],str) and isinstance(meta['date'],str) and isinstance(meta['items'],list)
+              history=[{k:c[k] for k in ('version','date','title','items')}]+c.get('history',[])
+              c={k:meta[k] for k in ('version','date','title','items')}
+              c['history']=history
+              c['source']={'bytes':len(data),'sha256':delta['target_sha256']}
+              v=n
+              print('Verified update v'+str(v))
+          pathlib.Path('build/release-config.json').write_text(json.dumps(c,ensure_ascii=False))
           assert b'<html' in data.lower() and b'</html>' in data.lower()
           pathlib.Path('build/index.html').write_bytes(data)
           pathlib.Path(f'dist/AfterTheHero_PC_v{v}.html').write_bytes(data)
           pathlib.Path('build/version').write_text(str(v))
           PY
       - name: Check release history and signing identity
+        id: history
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > build/releases.json
           python3 - <<'PY'
-          import json,re,pathlib
+          import json,re,pathlib,os
           v=int(pathlib.Path('build/version').read_text())
           releases=[r for page in json.loads(pathlib.Path('build/releases.json').read_text()) for r in page]
-          assert not any(r['tag_name']==f'v{v}' for r in releases), 'Release tag already exists; increment version (or remove an unpublished failed draft).'
+          existing=[r for r in releases if r['tag_name']==f'v{v}']
+          if existing:
+              assert all(not r['draft'] and not r['prerelease'] for r in existing), 'Unpublished release exists: resolve draft before retrying'
+              print(f'v{v} is already published; no new release needed.')
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('publish=false\\n'.replace('\\n','\n'))
+              raise SystemExit(0)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('publish=true\\n'.replace('\\n','\n'))
           stable=[]
           for r in releases:
               if r['draft'] or r['prerelease']: continue
@@ -68,16 +110,19 @@ jobs:
               pathlib.Path('build/expected-cert').write_text(prev['certificate_sha256'])
           PY
       - name: Set up Java 17
+        if: steps.history.outputs.publish == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - name: Set up Android SDK
+        if: steps.history.outputs.publish == 'true'
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
           log-accepted-android-sdk-licenses: false
       - name: Verify Android SDK installation
+        if: steps.history.outputs.publish == 'true'
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Missing Android SDK root}}"
@@ -86,6 +131,7 @@ jobs:
           for tool in aapt2 d8 zipalign apksigner; do test -x "$SDK/build-tools/35.0.0/$tool"; done
           javac -version
       - name: Compile Android wrapper and package game
+        if: steps.history.outputs.publish == 'true'
         run: |
           set -euo pipefail
           V=$(cat build/version)
@@ -103,6 +149,7 @@ jobs:
           PY
           "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
       - name: Sign with the permanent private key
+        if: steps.history.outputs.publish == 'true'
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -135,11 +182,12 @@ jobs:
           pathlib.Path('build/cert-sha256').write_text(cert)
           PY
       - name: Create verified release manifest
+        if: steps.history.outputs.publish == 'true'
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json,hashlib,pathlib,zipfile
-          c=json.loads(pathlib.Path('game/release-config.json').read_text()); v=c['version']
+          c=json.loads(pathlib.Path('build/release-config.json').read_text()); v=c['version']
           c.pop('source'); c['package']='com.afterthehero.stable'
           c['certificate_sha256']=pathlib.Path('build/cert-sha256').read_text()
           c['downloads']={}
@@ -156,6 +204,7 @@ jobs:
           pathlib.Path('build/release-notes.md').write_text(body)
           PY
       - name: Publish both verified files together
+        if: steps.history.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
