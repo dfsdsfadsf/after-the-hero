@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'game/**'
+      - 'game.html.part-*'
       - 'android/**'
       - 'scripts/build-release.sh'
       - '.github/workflows/release.yml'
@@ -32,7 +33,10 @@ jobs:
           v=c['version']; assert type(v) is int and 43<=v<=2100000000
           s=c['source']; parts=s['parts']; assert parts and len(parts)==len(set(parts))
           assert all(re.fullmatch(r'game[.]html[.]part-[0-9]{2,3}',p) for p in parts)
-          data=b''.join((pathlib.Path('game')/p).read_bytes() for p in parts)
+          def read_part(p):
+              preferred=pathlib.Path('game')/p
+              return (preferred if preferred.is_file() else pathlib.Path(p)).read_bytes()
+          data=b''.join(read_part(p) for p in parts)
           assert len(data)==s['bytes'] and hashlib.sha256(data).hexdigest()==s['sha256'], 'Game source checksum mismatch'
           assert b'<html' in data.lower() and b'</html>' in data.lower()
           pathlib.Path('build/index.html').write_bytes(data)
